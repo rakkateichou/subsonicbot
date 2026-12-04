@@ -1,6 +1,8 @@
 import hashlib
+import hmac
 import os
 import random
+import re
 import requests
 import sqlite3
 import base64
@@ -10,7 +12,7 @@ import logging
 import threading
 from dotenv import load_dotenv
 from telebot import TeleBot, types
-from flask import Flask, request, abort, Response, send_file
+from flask import Flask, request, abort, Response
 from mutagen.id3 import ID3, TIT2, TPE1, APIC, Encoding
 
 # -------------------------------------------------------------
@@ -20,12 +22,33 @@ load_dotenv()
 
 IS_DEBUG_MODE = os.getenv("BOT_DEBUG", "false").lower() in ("true", "1", "t", "yes", "y")
 
+# Subsonic logins travel in URLs (t and s replay a login, p is the password itself),
+# and requests puts the URL into its error messages. Telegram bot tokens look like
+# 123456789:AA...; they appear in Telegram API URLs right after "bot" (/bot123...:AA.../).
+_SUBSONIC_SECRET_PARAM = re.compile(r"(?<=[?&])(t|s|p)=[^&\s'\"]*")
+_BOT_TOKEN_PATTERN = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{30,}")
+
+
+def redact(text):
+    """Removes bot tokens and Subsonic login parameters from a log line."""
+    text = _BOT_TOKEN_PATTERN.sub("<bot token>", text)
+    return _SUBSONIC_SECRET_PARAM.sub(lambda match: f"{match.group(1)}=***", text)
+
+
+class RedactingFormatter(logging.Formatter):
+    """Formats a record, traceback included, then redacts secrets from it."""
+
+    def format(self, record):
+        return redact(super().format(record))
+
+
+_log_handler = logging.StreamHandler(sys.stdout)
+_log_handler.setFormatter(
+    RedactingFormatter('%(asctime)s [%(levelname)s] (%(threadName)s) %(message)s')
+)
 logging.basicConfig(
     level=logging.INFO if IS_DEBUG_MODE else logging.WARNING,
-    format='%(asctime)s [%(levelname)s] (%(threadName)s) %(message)s',
-    handlers=[
-        logging.StreamHandler(sys.stdout)
-    ]
+    handlers=[_log_handler],
 )
 logger = logging.getLogger("subsonicbot")
 logger.setLevel(logging.DEBUG if IS_DEBUG_MODE else logging.WARNING)
@@ -64,8 +87,6 @@ def prefetch_silent_mp3():
     except Exception as e:
         logger.warning(f"Failed to prefetch silent MP3 on startup: {e}. Will retry on-demand.")
 
-threading.Thread(target=prefetch_silent_mp3, name="PrefetchThread", daemon=True).start()
-
 if not BOT_TOKEN:
     logger.critical("BOT_TOKEN environment variable is not set! The bot cannot start.")
     raise ValueError("BOT_TOKEN environment variable is not set")
@@ -77,27 +98,66 @@ if not WEBHOOK_URL:
 else:
     logger.info(f"WEBHOOK_URL loaded: {WEBHOOK_URL}")
 
+
+def parse_user_ids(value):
+    """Reads a comma-separated list of Telegram user ids."""
+    user_ids = set()
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            user_ids.add(int(part))
+        except ValueError:
+            logger.error(f"Ignoring ALLOWED_USER_IDS entry that is not a user id: {part!r}")
+    return frozenset(user_ids)
+
+
+# Only these Telegram users are served. Anyone else could otherwise log the bot in to
+# any URL (which it then requests from inside the server's network) and use it freely.
+ALLOWED_USER_IDS = parse_user_ids(os.getenv("ALLOWED_USER_IDS"))
+if not ALLOWED_USER_IDS:
+    logger.critical(
+        "ALLOWED_USER_IDS is not set: every update will be ignored. "
+        "Set it to your Telegram user id (several ids: comma-separated)."
+    )
+
+# Telegram sends this secret in a header with every webhook call, so the webhook URL
+# itself needs no secret (it used to contain the bot token, which access logs printed).
+WEBHOOK_PATH = "/webhook"
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or hashlib.sha256(
+    f"subsonicbot-webhook:{BOT_TOKEN}".encode()
+).hexdigest()
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", WEBHOOK_SECRET):
+    logger.critical("WEBHOOK_SECRET may only hold 1-256 characters A-Z, a-z, 0-9, _ and -.")
+    raise ValueError("WEBHOOK_SECRET has characters Telegram does not allow")
+
 bot = TeleBot(BOT_TOKEN)
 
 BOT_USERNAME = "submusbot"
-try:
-    bot_info = bot.get_me()
-    BOT_USERNAME = bot_info.username
-    logger.info(f"Bot info loaded. Username: @{BOT_USERNAME}")
-except Exception as get_me_err:
-    logger.warning(f"Failed to fetch bot username dynamically: {get_me_err}. Defaulting to 'submusbot'")
 
-try:
-    bot.set_my_commands([
-        types.BotCommand("start", "Start the bot and get a welcome message"),
-        types.BotCommand("login", "Connect your Subsonic/Navidrome account"),
-        types.BotCommand("account", "View your connected account details"),
-        types.BotCommand("logout", "Disconnect your Subsonic/Navidrome account"),
-        types.BotCommand("help", "Show the list of supported commands")
-    ])
-    logger.info("Bot commands registered successfully with Telegram.")
-except Exception as set_cmd_err:
-    logger.warning(f"Failed to set bot commands in Telegram: {set_cmd_err}")
+
+def load_bot_profile():
+    """Fetches the bot's username and publishes its command list (network calls)."""
+    global BOT_USERNAME
+    try:
+        bot_info = bot.get_me()
+        BOT_USERNAME = bot_info.username
+        logger.info(f"Bot info loaded. Username: @{BOT_USERNAME}")
+    except Exception as get_me_err:
+        logger.warning(f"Failed to fetch bot username dynamically: {get_me_err}. Defaulting to 'submusbot'")
+
+    try:
+        bot.set_my_commands([
+            types.BotCommand("start", "Start the bot and get a welcome message"),
+            types.BotCommand("login", "Connect your Subsonic/Navidrome account"),
+            types.BotCommand("account", "View your connected account details"),
+            types.BotCommand("logout", "Disconnect your Subsonic/Navidrome account"),
+            types.BotCommand("help", "Show the list of supported commands")
+        ])
+        logger.info("Bot commands registered successfully with Telegram.")
+    except Exception as set_cmd_err:
+        logger.warning(f"Failed to set bot commands in Telegram: {set_cmd_err}")
 
 # -------------------------------------------------------------
 # DATABASE INITIALIZATION
@@ -371,8 +431,9 @@ def process_password(message, server_url, username):
             
     except requests.exceptions.RequestException as req_err:
         logger.warning(f"[LOGIN TEST FAILED] Network connection error: {req_err}")
+        # Only the kind of error: its text holds the request URL with the login in it.
         send_final_message(
-            f"❌ *Connection Error!*\n\nCould not reach the server.\n\n*Details:* `{str(req_err)}`\n\nPlease check that your server URL is correct, online, and publicly accessible, then try again with /login."
+            f"❌ *Connection Error!*\n\nCould not reach the server ({type(req_err).__name__}).\n\nPlease check that your server URL is correct, online, and publicly accessible, then try again with /login."
         )
         return
         
@@ -689,14 +750,14 @@ def process_chosen_track(user_id, track_id, inline_message_id):
         
         # 3. Fetch track metadata from Subsonic
         metadata_url = f"{rest_url}/getSong?id={track_id}&{auth}"
-        logger.info(f"[BACKGROUND WORKER] Fetching track metadata from: {metadata_url}")
-        
+        logger.info(f"[BACKGROUND WORKER] Fetching track metadata from: {rest_url}/getSong (id {track_id})")
+
         try:
             meta_req = requests.get(metadata_url, timeout=10)
             logger.debug(f"[BACKGROUND WORKER] getSong HTTP status: {meta_req.status_code}")
             meta_resp = meta_req.json()
         except Exception as e:
-            logger.exception(f"[BACKGROUND WORKER ERROR] Failed to fetch track metadata from {metadata_url}: {e}")
+            logger.exception(f"[BACKGROUND WORKER ERROR] Failed to fetch track metadata for {track_id}: {e}")
             return
             
         song = meta_resp.get('subsonic-response', {}).get('song', {})
@@ -715,7 +776,7 @@ def process_chosen_track(user_id, track_id, inline_message_id):
         cover_bytes = None
         if cover_id:
             cover_url = f"{rest_url}/getCoverArt?id={cover_id}&{auth}"
-            logger.info(f"[BACKGROUND WORKER] Fetching cover art image from: {cover_url}")
+            logger.info(f"[BACKGROUND WORKER] Fetching cover art image from: {rest_url}/getCoverArt (id {cover_id})")
             try:
                 cover_resp = requests.get(cover_url, timeout=15)
                 logger.debug(f"[BACKGROUND WORKER] getCoverArt HTTP status: {cover_resp.status_code}")
@@ -731,7 +792,7 @@ def process_chosen_track(user_id, track_id, inline_message_id):
                 
         # 5. Fetch actual audio data
         stream_url = f"{rest_url}/stream?id={track_id}&{auth}&format=mp3&maxBitrate=320"
-        logger.info(f"[BACKGROUND WORKER] Downloading raw audio stream from: {stream_url}")
+        logger.info(f"[BACKGROUND WORKER] Downloading raw audio stream from: {rest_url}/stream (id {track_id})")
         
         try:
             s_req = requests.get(stream_url, timeout=45)
@@ -890,7 +951,7 @@ def chosen_inline_result_handler(chosen_inline_result):
         logger.exception(f"[CHOSEN RESULT EVENT ERROR] Failed to spawn background worker thread: {spawn_err}")
 
 # -------------------------------------------------------------
-# LEGACY FALLBACK STREAM PROXY (FLASK)
+# PLACEHOLDER AUDIO (FLASK)
 # -------------------------------------------------------------
 app = Flask(__name__)
 
@@ -920,109 +981,48 @@ def serve_silent_mp3():
             return Response(b'', mimetype='audio/mpeg')
     return Response(SILENT_MP3_BYTES, mimetype='audio/mpeg')
 
-@app.route('/stream/<track_id>.mp3')
-def stream_proxy(track_id):
-    """
-    Proxies an audio stream from Navidrome and dynamically prepends
-    an ID3v2 metadata block containing the album cover so Telegram natively renders it.
-    """
-    user_id = request.args.get('uid')
-    logger.info(f"[STREAM PROXY] HTTP GET request received for track_id: {track_id}, user_id: {user_id}")
-    
-    if not user_id:
-        logger.warning("[STREAM PROXY ERROR] Missing user_id parameter in request.")
-        abort(400)
-        
-    try:
-        with sqlite3.connect(DATABASE_PATH) as conn:
-            row = conn.execute("SELECT server_url, username, password FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            
-        if not row:
-            logger.warning(f"[STREAM PROXY ERROR] User {user_id} credentials not found in database.")
-            abort(404)
-            
-        server_url, username, password = row
-        server_url = server_url.rstrip('/')
-        rest_url = server_url if server_url.endswith('/rest') else server_url + "/rest"
-        auth = get_auth_params(username, password)
-        logger.info(f"[STREAM PROXY] Resolved credentials for user {username}. Streaming from server: {rest_url}")
-        
-        # 1. Fetch metadata and cover from Navidrome
-        meta_url = f"{rest_url}/getSong?id={track_id}&{auth}"
-        logger.debug(f"[STREAM PROXY] Fetching song metadata: {meta_url}")
-        meta_resp = requests.get(meta_url, timeout=10).json()
-        song = meta_resp.get('subsonic-response', {}).get('song', {})
-        
-        title = song.get('title', 'Unknown')
-        artist = song.get('artist', 'Unknown')
-        cover_id = song.get('coverArt')
-        logger.debug(f"[STREAM PROXY] Metadata parsed: Title='{title}', Artist='{artist}', Cover ID={cover_id}")
-        
-        cover_bytes = None
-        if cover_id:
-            cover_url = f"{rest_url}/getCoverArt?id={cover_id}&{auth}"
-            logger.debug(f"[STREAM PROXY] Fetching cover art: {cover_url}")
-            cover_resp = requests.get(cover_url, timeout=10)
-            if cover_resp.status_code == 200:
-                cover_bytes = cover_resp.content
-                logger.debug(f"[STREAM PROXY] Cover art loaded. Size: {len(cover_bytes)} bytes")
-                
-        # 2. Request actual audio stream from Navidrome
-        stream_url = f"{rest_url}/stream?id={track_id}&{auth}&format=mp3&maxBitrate=320"
-        logger.info(f"[STREAM PROXY] Pulling audio stream from Navidrome: {stream_url}")
-        s_req = requests.get(stream_url, timeout=30)
-        if s_req.status_code != 200:
-            logger.error(f"[STREAM PROXY ERROR] Navidrome stream request failed with HTTP {s_req.status_code}")
-            abort(s_req.status_code)
-            
-        # 3. Modify ID3 tags in memory using Mutagen
-        logger.debug("[STREAM PROXY] Formatting and embedding ID3 tags in-memory...")
-        buf = io.BytesIO(s_req.content)
-        try:
-            tags = ID3(buf)
-        except Exception:
-            tags = ID3()
-            
-        tags.add(TIT2(encoding=Encoding.UTF8, text=title))
-        tags.add(TPE1(encoding=Encoding.UTF8, text=artist))
-        if cover_bytes:
-            mime_type = "image/jpeg" if cover_bytes.startswith(b'\xff\xd8') else "image/png"
-            tags.add(APIC(
-                encoding=Encoding.UTF8,
-                mime=mime_type,
-                type=3,
-                desc='Cover',
-                data=cover_bytes
-            ))
-            
-        buf.seek(0)
-        tags.save(buf, padding=lambda x: 0)
-        buf.seek(0)
-        
-        logger.info(f"[STREAM PROXY SUCCESS] Returning media stream for track_id: {track_id}")
-        return send_file(
-            buf,
-            mimetype='audio/mpeg',
-            as_attachment=True,
-            download_name=f"{track_id}.mp3"
-        )
-    except Exception as e:
-        logger.exception(f"[STREAM PROXY FATAL ERROR] streaming error: {e}")
-        abort(500)
-
 # -------------------------------------------------------------
 # WEBHOOK ENDPOINT
 # -------------------------------------------------------------
-@app.route(f'/{BOT_TOKEN}', methods=['POST'])
+# Update fields that carry the user who sent them. Updates of any other kind have no
+# sender to check and are ignored.
+_SENDER_FIELDS = (
+    "message",
+    "edited_message",
+    "inline_query",
+    "chosen_inline_result",
+    "callback_query",
+)
+
+
+def update_sender_id(update):
+    """The Telegram user id an update comes from, or None."""
+    for field in _SENDER_FIELDS:
+        item = getattr(update, field, None)
+        if item is not None:
+            sender = getattr(item, "from_user", None)
+            return sender.id if sender else None
+    return None
+
+
+@app.route(WEBHOOK_PATH, methods=['POST'])
 def webhook():
+    given_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(given_secret.encode(), WEBHOOK_SECRET.encode()):
+        logger.warning("[WEBHOOK WARNING] Rejected a webhook request without the right secret token.")
+        abort(403)
+
     if request.headers.get('content-type') == 'application/json':
         json_string = request.get_data().decode('utf-8')
-        logger.debug(f"[WEBHOOK] Received update request headers: {dict(request.headers)}")
-        logger.debug(f"[WEBHOOK] Raw incoming payload data: {json_string}")
-        
+
         try:
             update = types.Update.de_json(json_string)
             logger.info(f"[WEBHOOK] Successfully parsed update object. Update ID: {update.update_id}")
+            sender_id = update_sender_id(update)
+            if sender_id not in ALLOWED_USER_IDS:
+                # Acknowledged, so Telegram does not send it again.
+                logger.warning(f"[WEBHOOK] Ignored update {update.update_id} from user {sender_id}: not in ALLOWED_USER_IDS.")
+                return '', 200
             bot.process_new_updates([update])
             logger.debug(f"[WEBHOOK] Finished processing updates for update ID: {update.update_id}")
             return '', 200
@@ -1033,6 +1033,35 @@ def webhook():
         logger.warning(f"[WEBHOOK WARNING] Rejected webhook request with invalid content-type: {request.headers.get('content-type')}")
         abort(403)
 
+
+def register_webhook():
+    """Points Telegram at this server's webhook, with the secret it must send."""
+    try:
+        logger.info("Removing any existing webhooks from Telegram...")
+        webhook_removed = bot.remove_webhook()
+        logger.info(f"Telegram remove_webhook response: {webhook_removed}")
+    except Exception as wh_err:
+        logger.exception(f"Failed to remove webhook: {wh_err}")
+
+    if WEBHOOK_URL:
+        webhook_target = f"{WEBHOOK_URL.rstrip('/')}{WEBHOOK_PATH}"
+        logger.info(f"Setting webhook to {webhook_target}")
+        try:
+            webhook_set = bot.set_webhook(url=webhook_target, secret_token=WEBHOOK_SECRET)
+            logger.info(f"Telegram set_webhook response: {webhook_set}")
+        except Exception as wh_err:
+            logger.exception(f"Failed to register webhook with Telegram: {wh_err}")
+    else:
+        logger.warning("WEBHOOK_URL is NOT configured. The bot will NOT receive any updates via Webhook!")
+
+
+def startup():
+    """Everything that talks to the network before the server starts."""
+    threading.Thread(target=prefetch_silent_mp3, name="PrefetchThread", daemon=True).start()
+    load_bot_profile()
+    register_webhook()
+
+
 # -------------------------------------------------------------
 # MAIN STARTUP
 # -------------------------------------------------------------
@@ -1040,26 +1069,9 @@ if __name__ == '__main__':
     logger.info("==================================================")
     logger.info("Initializing Subsonic/Navidrome Telegram Bot Startup")
     logger.info("==================================================")
-    
-    try:
-        logger.info("Removing any existing webhooks from Telegram...")
-        webhook_removed = bot.remove_webhook()
-        logger.info(f"Telegram remove_webhook response: {webhook_removed}")
-    except Exception as wh_err:
-        logger.exception(f"Failed to remove webhook: {wh_err}")
-        
-    if WEBHOOK_URL:
-        # We append the BOT_TOKEN to the URL to ensure it's a secret endpoint
-        webhook_target = f"{WEBHOOK_URL.rstrip('/')}/{BOT_TOKEN}"
-        logger.info(f"Setting webhook to secret URL: {WEBHOOK_URL.rstrip('/')}/<BOT_TOKEN>")
-        try:
-            webhook_set = bot.set_webhook(url=webhook_target)
-            logger.info(f"Telegram set_webhook response: {webhook_set}")
-        except Exception as wh_err:
-            logger.exception(f"Failed to register webhook with Telegram: {wh_err}")
-    else:
-        logger.warning("WEBHOOK_URL is NOT configured. The bot will NOT receive any updates via Webhook!")
-    
+
+    startup()
+
     # Render or other PaaS platforms route dynamic ports via the PORT environment variable
     port = int(os.environ.get("PORT", default=8080))
     logger.info(f"Starting Flask server on host 0.0.0.0, port {port}...")
