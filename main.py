@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import itertools
 import os
 import random
 import re
@@ -10,8 +11,10 @@ import io
 import sys
 import logging
 import threading
+import time
 from dotenv import load_dotenv
 from telebot import TeleBot, types
+from telebot.apihelper import ApiTelegramException
 from flask import Flask, request, abort, Response
 from mutagen.id3 import ID3, TIT2, TPE1, APIC, Encoding
 
@@ -22,17 +25,29 @@ load_dotenv()
 
 IS_DEBUG_MODE = os.getenv("BOT_DEBUG", "false").lower() in ("true", "1", "t", "yes", "y")
 
-# Subsonic logins travel in URLs (t and s replay a login, p is the password itself),
-# and requests puts the URL into its error messages. Telegram bot tokens look like
-# 123456789:AA...; they appear in Telegram API URLs right after "bot" (/bot123...:AA.../).
-_SUBSONIC_SECRET_PARAM = re.compile(r"(?<=[?&])(t|s|p)=[^&\s'\"]*")
+# Secrets travel in URLs, and requests puts the URL into its error messages:
+# - Subsonic logins: t and s replay a login, p is the password itself;
+# - Telegram's setWebhook is a GET, so the webhook secret is a query parameter;
+# - a server URL may carry user:password@;
+# - bot tokens look like 123456789:AA... and follow "bot" in Telegram API URLs.
+_LOGIN_PARAM = re.compile(r"(?<=[?&])(t|s|p)=[^&\s'\"]*")
+# Named secrets in any form: a query (secret_token=...), keyword arguments
+# (password='...') or a dict ({'password': '...'}).
+_NAMED_SECRET = re.compile(r"\b(secret_token|password)(['\"]?\s*[=:]\s*['\"]?)[^&\s'\",}]+")
+_URL_USERINFO = re.compile(r"(?<=://)[^/@\s'\"]+@")
 _BOT_TOKEN_PATTERN = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{30,}")
+# This bot's own token and webhook secret, in whatever form they appear (added below).
+_SECRET_VALUES = []
 
 
 def redact(text):
-    """Removes bot tokens and Subsonic login parameters from a log line."""
+    """Removes bot tokens, the webhook secret and login parameters from a log line."""
+    for value in _SECRET_VALUES:
+        text = text.replace(value, "***")
     text = _BOT_TOKEN_PATTERN.sub("<bot token>", text)
-    return _SUBSONIC_SECRET_PARAM.sub(lambda match: f"{match.group(1)}=***", text)
+    text = _URL_USERINFO.sub("***@", text)
+    text = _NAMED_SECRET.sub(lambda match: f"{match.group(1)}{match.group(2)}***", text)
+    return _LOGIN_PARAM.sub(lambda match: f"{match.group(1)}=***", text)
 
 
 class RedactingFormatter(logging.Formatter):
@@ -42,14 +57,27 @@ class RedactingFormatter(logging.Formatter):
         return redact(super().format(record))
 
 
-_log_handler = logging.StreamHandler(sys.stdout)
+class StdoutHandler(logging.StreamHandler):
+    """Writes to sys.stdout as it is at the time of writing (tests capture it)."""
+
+    @property
+    def stream(self):
+        return sys.stdout
+
+    @stream.setter
+    def stream(self, value):
+        pass
+
+
+# Installed on the root logger directly: logging.basicConfig does nothing when the
+# root logger already has a handler, and then nothing would be redacted.
+_log_handler = StdoutHandler()
 _log_handler.setFormatter(
     RedactingFormatter('%(asctime)s [%(levelname)s] (%(threadName)s) %(message)s')
 )
-logging.basicConfig(
-    level=logging.INFO if IS_DEBUG_MODE else logging.WARNING,
-    handlers=[_log_handler],
-)
+_root_logger = logging.getLogger()
+_root_logger.setLevel(logging.INFO if IS_DEBUG_MODE else logging.WARNING)
+_root_logger.addHandler(_log_handler)
 logger = logging.getLogger("subsonicbot")
 logger.setLevel(logging.DEBUG if IS_DEBUG_MODE else logging.WARNING)
 
@@ -131,6 +159,7 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or hashlib.sha256(
 if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", WEBHOOK_SECRET):
     logger.critical("WEBHOOK_SECRET may only hold 1-256 characters A-Z, a-z, 0-9, _ and -.")
     raise ValueError("WEBHOOK_SECRET has characters Telegram does not allow")
+_SECRET_VALUES.extend(sorted({BOT_TOKEN, WEBHOOK_SECRET}, key=len, reverse=True))
 
 bot = TeleBot(BOT_TOKEN)
 
@@ -1034,32 +1063,46 @@ def webhook():
         abort(403)
 
 
-def register_webhook():
-    """Points Telegram at this server's webhook, with the secret it must send."""
-    try:
-        logger.info("Removing any existing webhooks from Telegram...")
-        webhook_removed = bot.remove_webhook()
-        logger.info(f"Telegram remove_webhook response: {webhook_removed}")
-    except Exception as wh_err:
-        logger.exception(f"Failed to remove webhook: {wh_err}")
+# Waits between attempts to register the webhook; the last one repeats.
+WEBHOOK_RETRY_DELAYS = (5, 15, 60, 300)
+_sleep = time.sleep
 
-    if WEBHOOK_URL:
-        webhook_target = f"{WEBHOOK_URL.rstrip('/')}{WEBHOOK_PATH}"
-        logger.info(f"Setting webhook to {webhook_target}")
+
+def register_webhook():
+    """Points Telegram at this server's webhook, with the secret it must send.
+
+    setWebhook replaces the previous webhook in one step, so nothing is removed first.
+    Until it succeeds Telegram keeps the updates for the old address, so a failure is
+    retried, except a request Telegram refuses as invalid. Returns whether it worked.
+    """
+    if not WEBHOOK_URL:
+        logger.warning("WEBHOOK_URL is NOT configured. The bot will NOT receive any updates via Webhook!")
+        return False
+
+    webhook_target = f"{WEBHOOK_URL.rstrip('/')}{WEBHOOK_PATH}"
+    logger.info(f"Setting webhook to {webhook_target}")
+    for attempt in itertools.count():
         try:
             webhook_set = bot.set_webhook(url=webhook_target, secret_token=WEBHOOK_SECRET)
             logger.info(f"Telegram set_webhook response: {webhook_set}")
+            return True
+        except ApiTelegramException as wh_err:
+            if 400 <= wh_err.error_code < 500 and wh_err.error_code != 429:
+                logger.error(f"Telegram refused the webhook {webhook_target}; not retrying: {wh_err}")
+                return False
+            error = wh_err
         except Exception as wh_err:
-            logger.exception(f"Failed to register webhook with Telegram: {wh_err}")
-    else:
-        logger.warning("WEBHOOK_URL is NOT configured. The bot will NOT receive any updates via Webhook!")
+            error = wh_err
+        delay = WEBHOOK_RETRY_DELAYS[min(attempt, len(WEBHOOK_RETRY_DELAYS) - 1)]
+        logger.error(f"Failed to register webhook with Telegram, retrying in {delay} s: {error}")
+        _sleep(delay)
 
 
 def startup():
-    """Everything that talks to the network before the server starts."""
+    """Everything that talks to the network, started before the server."""
     threading.Thread(target=prefetch_silent_mp3, name="PrefetchThread", daemon=True).start()
     load_bot_profile()
-    register_webhook()
+    threading.Thread(target=register_webhook, name="WebhookThread", daemon=True).start()
 
 
 # -------------------------------------------------------------

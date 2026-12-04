@@ -1,10 +1,10 @@
+import atexit
 import os
+import shutil
 import socket
 import sys
 import tempfile
 from pathlib import Path
-
-import pytest
 
 # The tests never reach the network; anything that tries is recorded and refused.
 NETWORK_CALLS = []
@@ -22,12 +22,9 @@ socket.getaddrinfo = _refuse("getaddrinfo")
 socket.socket.connect = _refuse("connect")
 
 
-@pytest.fixture
-def network_calls():
-    return NETWORK_CALLS
-
 # main.py reads its settings when imported, so they are set before any test imports it.
 _DATA_DIR = tempfile.mkdtemp(prefix="subsonicbot-tests-")
+atexit.register(shutil.rmtree, _DATA_DIR, ignore_errors=True)
 os.environ.update(
     {
         "BOT_TOKEN": "123456789:AAtest-token-that-only-the-tests-use_x",

@@ -17,9 +17,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Pre-create data directory for persistent SQLite volume mounts
 RUN mkdir -p /app/data
 
-# Copy pyproject.toml and install Python dependencies
-COPY pyproject.toml ./
-RUN pip install --no-cache-dir .
+# Install the exact versions in uv.lock (the ones CI tests), with their hashes
+COPY --from=ghcr.io/astral-sh/uv:0.11.26 /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock ./
+RUN uv export --locked --no-dev --no-emit-project --format requirements-txt -o /tmp/requirements.txt \
+    && pip install --no-cache-dir --no-deps --require-hashes -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
 
 # Copy the rest of the project files
 COPY . .

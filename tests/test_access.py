@@ -2,13 +2,20 @@ import json
 import logging
 import re
 import sqlite3
+import threading
+import uuid
 from types import SimpleNamespace
 
 import pytest
 import requests
+from conftest import NETWORK_CALLS
 from telebot import types
+from telebot.apihelper import ApiTelegramException
 
 import main
+
+# Read now: later tests try the network on purpose (and are refused).
+NETWORK_CALLS_AT_IMPORT = list(NETWORK_CALLS)
 
 ALLOWED = 42
 STRANGER = 99
@@ -141,14 +148,108 @@ def test_allowed_user_ids_are_read_from_a_list():
     assert main.parse_user_ids(None) == frozenset()
 
 
-def test_the_webhook_is_registered_with_its_secret(monkeypatch):
+@pytest.fixture
+def sleeps(monkeypatch):
+    waited = []
+    monkeypatch.setattr(main, "_sleep", waited.append)
+    return waited
+
+
+def test_the_webhook_is_registered_with_its_secret(monkeypatch, sleeps):
     calls = []
-    monkeypatch.setattr(main.bot, "remove_webhook", lambda: True)
     monkeypatch.setattr(main.bot, "set_webhook", lambda **kwargs: calls.append(kwargs) or True)
 
-    main.register_webhook()
+    assert main.register_webhook() is True
 
     assert calls == [{"url": "https://bot.example/webhook", "secret_token": main.WEBHOOK_SECRET}]
+    assert sleeps == []
+
+
+def test_the_old_webhook_is_not_removed_first(monkeypatch, sleeps):
+    # setWebhook replaces it; removing it first loses updates if setting then fails.
+    def remove_webhook():
+        raise AssertionError("remove_webhook called")
+
+    monkeypatch.setattr(main.bot, "remove_webhook", remove_webhook)
+    monkeypatch.setattr(main.bot, "set_webhook", lambda **kwargs: True)
+
+    assert main.register_webhook() is True
+
+
+def test_a_failed_registration_is_retried_until_it_works(monkeypatch, sleeps):
+    outcomes = [requests.exceptions.ConnectionError("no DNS yet")] * 5 + [True]
+
+    def set_webhook(**kwargs):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(main.bot, "set_webhook", set_webhook)
+
+    assert main.register_webhook() is True
+
+    assert sleeps == [5, 15, 60, 300, 300]
+
+
+@pytest.mark.parametrize("code, retried", [(400, False), (401, False), (429, True), (502, True)])
+def test_only_a_webhook_telegram_refuses_is_not_retried(monkeypatch, sleeps, code, retried):
+    outcomes = [ApiTelegramException("setWebhook", None, {"error_code": code, "description": "no"}), True]
+
+    def set_webhook(**kwargs):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(main.bot, "set_webhook", set_webhook)
+
+    assert main.register_webhook() is retried
+    assert sleeps == ([5] if retried else [])
+
+
+def test_startup_does_not_wait_for_the_webhook(monkeypatch):
+    # Registration may retry for a long time; the server must start meanwhile.
+    answer = threading.Event()
+    registered = threading.Event()
+
+    def set_webhook(**kwargs):
+        answer.wait(5)
+        registered.set()
+        return True
+
+    monkeypatch.setattr(main.bot, "set_webhook", set_webhook)
+    monkeypatch.setattr(main, "prefetch_silent_mp3", lambda: None)
+    monkeypatch.setattr(main, "load_bot_profile", lambda: None)
+
+    main.startup()
+
+    assert not registered.is_set()
+    answer.set()
+    assert registered.wait(5)
+
+
+class Stop(Exception):
+    pass
+
+
+def test_a_failed_registration_logs_no_secret(monkeypatch, capsys):
+    # The real telebot, with the network refused (conftest): setWebhook is a GET, so the
+    # error names the URL with the token in its path and the secret in its query.
+    def stop(delay):
+        raise Stop
+
+    monkeypatch.setattr(main, "_sleep", stop)
+
+    with pytest.raises(Stop):
+        main.register_webhook()
+
+    out = capsys.readouterr().out
+    assert "Failed to register webhook" in out
+    assert "setWebhook" in out
+    assert main.WEBHOOK_SECRET not in out
+    assert main.BOT_TOKEN not in out
+    assert main.BOT_TOKEN.split(":")[1] not in out
 
 
 def test_the_webhook_secret_is_not_the_token():
@@ -157,9 +258,9 @@ def test_the_webhook_secret_is_not_the_token():
     assert main.BOT_TOKEN.split(":")[1] not in main.WEBHOOK_SECRET
 
 
-def test_importing_the_bot_makes_no_network_calls(network_calls):
+def test_importing_the_bot_makes_no_network_calls():
     # Telegram and GitHub are called from startup(), which only `python main.py` runs.
-    assert network_calls == []
+    assert NETWORK_CALLS_AT_IMPORT == []
 
 
 def formatted(message, *, exc_info=None):
@@ -192,11 +293,49 @@ def test_logs_hide_logins_in_tracebacks():
     assert "pepper" not in line
 
 
-def test_logs_hide_the_bot_token():
-    line = formatted(f"POST https://api.telegram.org/bot{main.BOT_TOKEN}/sendAudio failed")
+def test_logs_hide_bot_tokens():
+    other_token = "987654321:BBanother-bots-token-in-a-url_0123456"
+    line = formatted(
+        f"POST https://api.telegram.org/bot{main.BOT_TOKEN}/sendAudio failed;"
+        f" GET https://api.telegram.org/bot{other_token}/getMe"
+    )
 
     assert main.BOT_TOKEN not in line
-    assert "<bot token>" in line
+    assert main.BOT_TOKEN.split(":")[1] not in line
+    assert other_token not in line
+    assert "/bot<bot token>/getMe" in line
+
+
+def test_logs_hide_the_webhook_secret():
+    line = formatted(
+        "GET https://api.telegram.org/bot0/setWebhook?url=https%3A%2F%2Fbot.example%2Fwebhook"
+        f"&secret_token={main.WEBHOOK_SECRET} failed; and secret_token=someone-elses"
+        f" and the bare value {main.WEBHOOK_SECRET}"
+    )
+
+    assert main.WEBHOOK_SECRET not in line
+    assert "someone-elses" not in line
+    assert "&secret_token=***" in line
+
+
+def test_logs_hide_passwords_in_server_urls():
+    line = formatted("Testing http://me:hunter2@music.example:4533/rest and https://tok@host/x")
+
+    assert "hunter2" not in line
+    assert "tok@" not in line
+    assert "http://***@music.example:4533/rest" in line
+
+
+def test_everything_the_bot_logs_is_redacted(capsys):
+    assert main._log_handler in logging.getLogger().handlers
+
+    logging.getLogger("subsonicbot").error("GET http://me:pw@host/rest/ping?u=me&t=abcdef&s=xyz")
+    logging.getLogger("werkzeug").error(f"POST /{main.BOT_TOKEN} HTTP/1.1 404")
+
+    out = capsys.readouterr().out
+    assert "/rest/ping?u=me&t=***&s=***" in out
+    assert "pw@" not in out
+    assert main.BOT_TOKEN not in out
 
 
 def test_the_webhook_does_not_log_what_users_send(client, processed, caplog):
@@ -240,13 +379,22 @@ def test_a_failed_login_check_does_not_show_the_login(monkeypatch, chat):
     assert "music.internal" not in result
 
 
-def test_fetching_a_track_logs_no_login(monkeypatch, caplog):
-    caplog.set_level(logging.DEBUG)
+@pytest.fixture
+def logged_in():
+    """The allowed user's saved login; removed again, with what the test cached."""
     with sqlite3.connect(main.DATABASE_PATH) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO users (user_id, server_url, username, password) VALUES (?, ?, ?, ?)",
             (ALLOWED, "http://music.internal:4533", "me", "pw"),
         )
+    yield
+    with sqlite3.connect(main.DATABASE_PATH) as conn:
+        conn.execute("DELETE FROM users WHERE user_id = ?", (ALLOWED,))
+        conn.execute("DELETE FROM file_cache")
+
+
+def test_fetching_a_track_logs_no_login(monkeypatch, caplog, logged_in):
+    caplog.set_level(logging.DEBUG)
 
     def subsonic(url, **kwargs):
         if "/getSong" in url:
@@ -264,7 +412,7 @@ def test_fetching_a_track_logs_no_login(monkeypatch, caplog):
     edits = []
     monkeypatch.setattr(main.bot, "edit_message_media", lambda **kwargs: edits.append(kwargs) or True)
 
-    main.process_chosen_track(ALLOWED, "track-logging-test", "inline-1")
+    main.process_chosen_track(ALLOWED, f"track-{uuid.uuid4().hex}", "inline-1")
 
     assert edits  # the track was really fetched and sent
     assert "getSong" in caplog.text
