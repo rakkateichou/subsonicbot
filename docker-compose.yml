@@ -9,6 +9,8 @@ services:
       - PORT=8080
       - DATABASE_PATH=/app/data/users.db
       - BOT_TOKEN=your_telegram_bot_token
+      # Your Telegram user id; several: comma-separated. Unset serves nobody.
+      - ALLOWED_USER_IDS=your_telegram_user_id
       - WEBHOOK_URL=https://your_server
       - BOT_DEBUG=False
     volumes:

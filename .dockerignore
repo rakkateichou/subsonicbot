@@ -1,0 +1,11 @@
+# Keep secrets, local state and tooling out of the image (COPY . . takes the rest).
+.git
+.github
+.venv
+__pycache__
+*.py[oc]
+.env
+*.db
+data/
+tests/
+.pytest_cache

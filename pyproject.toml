@@ -11,3 +11,11 @@ dependencies = [
     "pytelegrambotapi>=4.33.0",
     "telebot>=0.0.5",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
