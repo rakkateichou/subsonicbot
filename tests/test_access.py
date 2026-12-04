@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 from conftest import NETWORK_CALLS
-from telebot import types
+from telebot import apihelper, types
 from telebot.apihelper import ApiTelegramException
 
 import main
@@ -167,13 +167,19 @@ def test_the_webhook_is_registered_with_its_secret(monkeypatch, sleeps):
 
 def test_the_old_webhook_is_not_removed_first(monkeypatch, sleeps):
     # setWebhook replaces it; removing it first loses updates if setting then fails.
-    def remove_webhook():
-        raise AssertionError("remove_webhook called")
+    # Recorded where telebot talks to Telegram, so no wrapper can hide another request.
+    sent = []
 
-    monkeypatch.setattr(main.bot, "remove_webhook", remove_webhook)
-    monkeypatch.setattr(main.bot, "set_webhook", lambda **kwargs: True)
+    def make_request(token, method_name, method="get", params=None, files=None):
+        sent.append((method_name, dict(params or {})))
+        return True
+
+    monkeypatch.setattr(apihelper, "_make_request", make_request)
 
     assert main.register_webhook() is True
+    assert sent == [
+        ("setWebhook", {"url": "https://bot.example/webhook", "secret_token": main.WEBHOOK_SECRET})
+    ]
 
 
 def test_a_failed_registration_is_retried_until_it_works(monkeypatch, sleeps):
@@ -318,12 +324,23 @@ def test_logs_hide_the_webhook_secret():
     assert "&secret_token=***" in line
 
 
-def test_logs_hide_passwords_in_server_urls():
-    line = formatted("Testing http://me:hunter2@music.example:4533/rest and https://tok@host/x")
+@pytest.mark.parametrize("password", ["hunter2", "p@ss", "it's-mine", 'say"hi', "a,b;c"])
+def test_logs_hide_passwords_in_server_urls(password):
+    line = formatted(f"Testing http://me:{password}@music.example:4533/rest and https://tok@host/x")
 
-    assert "hunter2" not in line
+    assert password not in line
     assert "tok@" not in line
     assert "http://***@music.example:4533/rest" in line
+
+
+def test_logs_hide_url_encoded_logins():
+    once = "%3Fu%3Dme%26t%3D0123456789abcdef%26s%3Dsalt12%26v%3D1.16.1"
+    twice = "%253Fu%253Dme%2526t%253Dfedcba9876543210%2526s%253Dpepper"
+    line = formatted(f"302 to https://sso.example/?rd=https%3A%2F%2Fmusic%2Frest%2Fping{once} then {twice}")
+
+    for secret in ("0123456789abcdef", "salt12", "fedcba9876543210", "pepper"):
+        assert secret not in line
+    assert "%26t%3D***%26s%3D***%26v%3D1.16.1" in line
 
 
 def test_everything_the_bot_logs_is_redacted(capsys):
@@ -358,8 +375,55 @@ def chat(monkeypatch):
         return SimpleNamespace(message_id=len(sent))
 
     monkeypatch.setattr(main.bot, "send_message", send_message)
+    monkeypatch.setattr(main.bot, "reply_to", lambda message, text, **kwargs: send_message(message.chat.id, text))
     monkeypatch.setattr(main.bot, "delete_message", lambda *args, **kwargs: True)
     return sent
+
+
+@pytest.fixture
+def next_steps(monkeypatch):
+    """The handlers the bot waits to hand the next message to."""
+    steps = []
+    monkeypatch.setattr(main.bot, "register_next_step_handler", lambda message, step, *args: steps.append(step))
+    return steps
+
+
+def test_login_refuses_a_url_with_a_login_in_it(chat, next_steps, caplog, monkeypatch):
+    caplog.set_level(logging.DEBUG)
+    deleted = []
+    monkeypatch.setattr(main.bot, "delete_message", lambda chat_id, message_id: deleted.append(message_id))
+    message = types.Message.de_json(message_update(ALLOWED, text="http://me:p@ss@music.example:4533")["message"])
+
+    main.process_url(message)
+
+    assert next_steps == []
+    assert "without a username or password" in chat[-1]
+    assert deleted == [message.message_id]  # it holds a password
+    assert "p@ss" not in caplog.text and "ss@music" not in caplog.text
+
+
+def test_login_goes_on_to_the_username_after_a_plain_url(chat, next_steps):
+    message = types.Message.de_json(message_update(ALLOWED, text="https://music.example:4533/")["message"])
+
+    main.process_url(message)
+
+    assert next_steps == [main.process_username]
+
+
+def test_account_shows_no_login_saved_in_the_url(chat):
+    with sqlite3.connect(main.DATABASE_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO users (user_id, server_url, username, password) VALUES (?, ?, ?, ?)",
+            (ALLOWED, "http://me:old-secret@music.example:4533", "me", "pw"),
+        )
+    try:
+        main.account_cmd(types.Message.de_json(message_update(ALLOWED, text="/account")["message"]))
+    finally:
+        with sqlite3.connect(main.DATABASE_PATH) as conn:
+            conn.execute("DELETE FROM users WHERE user_id = ?", (ALLOWED,))
+
+    assert "http://music.example:4533" in chat[-1]
+    assert "old-secret" not in chat[-1]
 
 
 def test_a_failed_login_check_does_not_show_the_login(monkeypatch, chat):

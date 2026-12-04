@@ -31,10 +31,14 @@ IS_DEBUG_MODE = os.getenv("BOT_DEBUG", "false").lower() in ("true", "1", "t", "y
 # - a server URL may carry user:password@;
 # - bot tokens look like 123456789:AA... and follow "bot" in Telegram API URLs.
 _LOGIN_PARAM = re.compile(r"(?<=[?&])(t|s|p)=[^&\s'\"]*")
+# The same inside a URL-encoded URL (a redirect's ?rd=..., a Telegram API query), once
+# or more: %26t%3D<value> or %2526t%253D<value>.
+_ENCODED_LOGIN_PARAM = re.compile(r"(?i)(%(?:25)*(?:26|3F))(t|s|p)(%(?:25)*3D)[^%&\s'\"]*")
 # Named secrets in any form: a query (secret_token=...), keyword arguments
 # (password='...') or a dict ({'password': '...'}).
 _NAMED_SECRET = re.compile(r"\b(secret_token|password)(['\"]?\s*[=:]\s*['\"]?)[^&\s'\",}]+")
-_URL_USERINFO = re.compile(r"(?<=://)[^/@\s'\"]+@")
+# Up to the last @ before the path: passwords may hold @, quotes and more.
+_URL_USERINFO = re.compile(r"(?<=://)[^/\s]*@")
 _BOT_TOKEN_PATTERN = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{30,}")
 # This bot's own token and webhook secret, in whatever form they appear (added below).
 _SECRET_VALUES = []
@@ -47,7 +51,16 @@ def redact(text):
     text = _BOT_TOKEN_PATTERN.sub("<bot token>", text)
     text = _URL_USERINFO.sub("***@", text)
     text = _NAMED_SECRET.sub(lambda match: f"{match.group(1)}{match.group(2)}***", text)
+    text = _ENCODED_LOGIN_PARAM.sub(lambda match: f"{match.group(1)}{match.group(2)}{match.group(3)}***", text)
     return _LOGIN_PARAM.sub(lambda match: f"{match.group(1)}=***", text)
+
+
+def without_credentials(url):
+    """The URL without a user:password@ part, to show or log."""
+    scheme, separator, rest = url.partition("://")
+    if separator and "@" in rest:
+        return f"{scheme}://{rest.rpartition('@')[2]}"
+    return url
 
 
 class RedactingFormatter(logging.Formatter):
@@ -277,7 +290,7 @@ def account_cmd(message):
             row = conn.execute("SELECT server_url, username FROM users WHERE user_id = ?", (user_id,)).fetchone()
         
         if row:
-            server_url = row[0]
+            server_url = without_credentials(row[0])  # logins saved before URLs were checked
             username = row[1]
             account_text = (
                 "👤 *Connected Account Details:*\n"
@@ -351,8 +364,23 @@ def process_url(message):
         return
     user_id = message.from_user.id
     server_url = message.text.strip().rstrip('/')
+
+    # The next steps ask for the login; a URL holding one would be stored and logged as is.
+    if "@" in server_url or any(char.isspace() for char in server_url):
+        logger.warning(f"[LOGIN STEP 1 FAILED] URL with a login or spaces in it from user_id {user_id}")
+        try:
+            bot.delete_message(message.chat.id, message.message_id)
+        except Exception as delete_err:
+            logger.warning(f"[LOGIN WARNING] Failed to delete the URL message: {delete_err}")
+        bot.send_message(
+            message.chat.id,
+            "Please send the server URL without a username or password in it; the next steps ask for those. Start again with /login.",
+            reply_markup=types.ReplyKeyboardRemove()
+        )
+        return
+
     logger.info(f"[LOGIN STEP 1] process_url for user_id {user_id}: Input url='{server_url}'")
-    
+
     if not server_url.startswith('http'):
         logger.warning(f"[LOGIN STEP 1 FAILED] Invalid URL scheme from user_id {user_id}: '{server_url}'")
         bot.reply_to(
